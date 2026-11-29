@@ -2,7 +2,6 @@ const fs = require('fs');
 const config = require('../config');
 const dbHelper = require('../database');
 
-// تخزين الحوادث لتجنب تكرار رسالة التقرير عند إرسال عدة جهات اتصال في نفس اللحظة
 const killerIncidents = new Map();
 const unlockTimers = new Map();
 const botSentMessageIds = new Set();
@@ -151,7 +150,6 @@ async function handleGroupJoinRequest(sock, requestEvent, logFn) {
   logFn('DETECT', `كشاف رصد طلب انضمام (Request) لحساب مرتبط ببوت: ${num} في ${groupJid}`);
 
   if (groupCfg.detectorMode === 'kick') {
-    // رفض طلب الانضمام فوراً إن أمكن وإرسال إنذار
     if (typeof sock.groupRequestParticipantsUpdate === 'function') {
       await sock.groupRequestParticipantsUpdate(groupJid, [participant], 'reject').catch(() => {});
     }
@@ -196,7 +194,6 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
         `🤖 *السبب:* الحساب مرتبط ببوت`,
         `🔨 *الإجراء:* تم الطرد فوراً لحماية القروب`
       ]);
-      // الطرد أولاً ثم إرسال رسالة الإنذار بأقصى سرعة
       await sock.groupParticipantsUpdate(groupJid, [pJid], 'remove').catch(() => {});
       await sendBotMessage(sock, groupJid, { text: kickMsg, mentions: [pJid] }).catch(() => {});
     } else {
@@ -211,7 +208,7 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
 
 /**
  * تنفيذ وضع السفاح:
- * 1) طرد الشخص فوراً
+ * 1) طرد الشخص فوراً أولاً
  * 2) حذف كل جهات الاتصال
  * 3) قفل القروب
  * 4) رسالة تقرير واحدة فقط
@@ -232,7 +229,7 @@ async function executeKillerFast(sock, groupJid, offenderJid, msg, logFn) {
     };
     killerIncidents.set(incidentKey, incident);
 
-    // الخطوة 1: الطرد فوراً كأول خطوة قبل أي شيء آخر
+    // الخطوة 1: الطرد فوراً كأول خطوة
     sock.groupParticipantsUpdate(groupJid, [offenderJid], 'remove').catch((err) => {
       logFn('WARN', `فشل الطرد الفوري للرقم ${offenderNum}: ${err.message}`);
     });
@@ -247,10 +244,10 @@ async function executeKillerFast(sock, groupJid, offenderJid, msg, logFn) {
         logFn('WARN', `فشل قفل القروب ${groupJid}: ${err.message}`);
       });
 
-    // جدولة فتح القروب بعد دقيقة كاملة
     if (unlockTimers.has(groupJid)) {
       clearTimeout(unlockTimers.get(groupJid));
     }
+
     const timer = setTimeout(() => {
       unlockTimers.delete(groupJid);
       sock
@@ -266,7 +263,6 @@ async function executeKillerFast(sock, groupJid, offenderJid, msg, logFn) {
     }, config.lockDurationMs);
     unlockTimers.set(groupJid, timer);
 
-    // إرسال رسالة التقرير مرة واحدة فقط بعد ثانية واحدة من بدء الهجوم لضمان شمول عدد الجهات المحذوفة
     setTimeout(() => {
       const current = killerIncidents.get(incidentKey);
       killerIncidents.delete(incidentKey);
@@ -325,7 +321,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
     `تم قراءة رسالة من ${senderNum || 'المالك'} في ${remoteJid}${trimmed ? ` | "${trimmed.slice(0, 35)}"` : ''}`
   );
 
-  // فحص أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب -> وضع السفاح الفوري
+  // أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب -> وضع السفاح الفوري
   const contacts = extractContactsFromMessage({ message: unwrapped });
   if (contacts.length > 0 && dbHelper.isGroupInstalled(remoteJid) && !ownerAuthorized) {
     logFn('KILLER', `سفاح: رصد جهة اتصال من ${senderNum} في ${remoteJid}`);
@@ -474,8 +470,18 @@ async function handleIncomingMessage(sock, msg, logFn) {
   }
 }
 
+function clearCaches() {
+  botSentMessageIds.clear();
+  for (const [key, val] of killerIncidents.entries()) {
+    if (val.reported) {
+      killerIncidents.delete(key);
+    }
+  }
+}
+
 module.exports = {
   handleIncomingMessage,
   handleGroupParticipantsUpdate,
-  handleGroupJoinRequest
+  handleGroupJoinRequest,
+  clearCaches
 };
