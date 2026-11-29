@@ -4,7 +4,6 @@ const dbHelper = require('../database');
 
 const activeKillerIncidents = new Map();
 const unlockTimers = new Map();
-// تخزين معرفات الرسائل التي أرسلها البوت نفسه حتى لا يعيد معالجتها كأوامر
 const botSentMessageIds = new Set();
 
 function extractNumber(jid) {
@@ -18,9 +17,6 @@ function normalizeJid(jid) {
   return num ? `${num}@s.whatsapp.net` : jid;
 }
 
-/**
- * التحقق مما إذا كان المرسل هو المالك (يدعم الأرقام العادية و LID وحساب البوت نفسه)
- */
 function isOwner(msg, senderJid, sock) {
   const botIdNum = extractNumber(sock?.user?.id);
   const botLidNum = extractNumber(sock?.user?.lid);
@@ -101,11 +97,11 @@ function extractContactsFromMessage(msg) {
   return contacts;
 }
 
-function isSuspiciousContact(contact) {
-  const combined = `${contact.displayName} ${contact.vcard}`;
-  const hasLink = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|t\.me\/|wa\.me\/|bit\.ly\/|tinyurl\.com\/)/i.test(combined);
-  const vcardLength = (contact.vcard || '').length;
-  return hasLink || vcardLength > 1800;
+/**
+ * أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب تُعتبر مشمولة بوضع السفاح
+ */
+function shouldTriggerKillerForContact(contact) {
+  return Boolean(contact);
 }
 
 async function executeKillerProtocol(sock, groupJid, offenderJid, batchMessages, logFn) {
@@ -125,10 +121,11 @@ async function executeKillerProtocol(sock, groupJid, offenderJid, batchMessages,
   };
   activeKillerIncidents.set(incidentKey, incident);
 
+  // 1. استجابة فورية من أول جهة اتصال: طرد المرسل + قفل القروب
   try {
     await sock.groupParticipantsUpdate(groupJid, [offenderJid], 'remove');
   } catch (err) {
-    logFn('WARN', `تعذر طرد المخرب ${extractNumber(offenderJid)} في ${groupJid}: ${err.message}`);
+    logFn('WARN', `تعذر طرد المرسل ${extractNumber(offenderJid)} في ${groupJid}: ${err.message}`);
   }
 
   try {
@@ -137,6 +134,7 @@ async function executeKillerProtocol(sock, groupJid, offenderJid, batchMessages,
     logFn('WARN', `تعذر إغلاق القروب ${groupJid}: ${err.message}`);
   }
 
+  // منح مهلة قصيرة جداً (350ms) لتجميع أي جهات اتصال أخرى أُرسلت في نفس الدفعة وحذفها جميعاً
   setTimeout(async () => {
     const current = activeKillerIncidents.get(incidentKey);
     activeKillerIncidents.delete(incidentKey);
@@ -162,7 +160,7 @@ async function executeKillerProtocol(sock, groupJid, offenderJid, batchMessages,
 
       const reportText = formatDecoratedMessage('تمت مكافحة التبنيد بنجاح', [
         `🛡️ *النظام:* وضع السفاح الدفاعي`,
-        `👤 *المخالف المطرود:* @${offenderNum}`,
+        `👤 *المطرود:* @${offenderNum}`,
         `🗑️ *جهات الاتصال المحذوفة:* ${deletedCount}`,
         `🔒 *حالة القروب:* مغلق لمدة دقيقة كاملة ثم يُفتح تلقائياً`
       ]);
@@ -243,10 +241,8 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
 async function handleIncomingMessage(sock, msg, logFn) {
   if (!msg?.message) return;
 
-  // تجاهل الرسائل التي أرسلها البوت نفسه لمنع التكرار
   if (msg.key?.id && botSentMessageIds.has(msg.key.id)) return;
 
-  // فك رسائل ephemeral أو viewOnce إن وجدت
   const unwrapped =
     msg.message.ephemeralMessage?.message ||
     msg.message.viewOnceMessage?.message ||
@@ -270,15 +266,17 @@ async function handleIncomingMessage(sock, msg, logFn) {
 
   const trimmed = text.trim();
 
-  // تسجيل قراءة الرسالة بشكل واضح في اللوق
-  logFn('READ', `تم قراءة رسالة من ${senderNum || 'المالك'} في قروب ${remoteJid}${trimmed ? ` | النص: "${trimmed.slice(0, 40)}"` : ''}`);
+  logFn(
+    'READ',
+    `تم قراءة رسالة من ${senderNum || 'المالك'} في قروب ${remoteJid}${trimmed ? ` | النص: "${trimmed.slice(0, 40)}"` : ''}`
+  );
 
-  // فحص جهات الاتصال الملغمة
+  // فحص أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب
   const contacts = extractContactsFromMessage({ message: unwrapped });
   if (contacts.length > 0 && dbHelper.isGroupInstalled(remoteJid)) {
-    const hasSuspicious = contacts.some(isSuspiciousContact);
-    if (hasSuspicious && !ownerAuthorized) {
-      logFn('KILLER', `رصد جهة اتصال ملغمة من ${senderNum} في ${remoteJid}`);
+    const hasContact = contacts.some(shouldTriggerKillerForContact);
+    if (hasContact && !ownerAuthorized) {
+      logFn('KILLER', `رصد إرسال جهة اتصال (${contacts.length}) من ${senderNum} في ${remoteJid}`);
       await executeKillerProtocol(sock, remoteJid, normalizeJid(rawSender), [msg], logFn);
       return;
     }
@@ -304,7 +302,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
       `🔭 *${config.prefix}كشاف* — رصد الحسابات المرتبطة ببوت (طرد أو تنبيه)`,
       `   ↳ *${config.prefix}كشاف تشغيل* — تفعيل الطرد مع رسالة الإنذار`,
       `   ↳ *${config.prefix}كشاف اطفاء* — إيقاف الطرد والاكتفاء بالتنبيه فقط`,
-      `🗡️ *${config.prefix}سفاح* — تفعيل/تأكيد درع مكافحة جهات الاتصال الملغمة`,
+      `🗡️ *${config.prefix}سفاح* — تفعيل/تأكيد درع مكافحة جهات الاتصال`,
       `📜 *${config.prefix}اوامر* — عرض هذه القائمة الكاملة للأوامر`
     ]);
 
@@ -335,7 +333,6 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // منع تنفيذ بقية الأوامر إذا لم يكن القروب منصوباً
   if (!dbHelper.isGroupInstalled(remoteJid)) {
     return;
   }
@@ -422,7 +419,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
   if (cmd === 'سفاح') {
     const replyText = formatDecoratedMessage('تفعيل وضع السفاح', [
       `🗡️ *الحالة:* جاهز ومفعّل بأقصى سرعة`,
-      `⚡ *آلية العمل:* رصد فوري لأول جهة اتصال ملغمة، طرد المرسل، حذف جميع جهات الاتصال، وقفل القروب لمدة دقيقة كاملة ثم فتحه تلقائياً`,
+      `⚡ *آلية العمل:* رصد فوري لأول جهة اتصال، طرد المرسل، حذف جميع جهات الاتصال، وقفل القروب لمدة دقيقة كاملة ثم فتحه تلقائياً`,
       `📩 *التقارير:* رسالة واحدة جامعة بعد إتمام العملية`
     ]);
     await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
