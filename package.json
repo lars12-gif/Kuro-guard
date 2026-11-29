@@ -1,0 +1,14 @@
+{
+  "name": "kuro-gard-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp Group Protection & Management Bot using Baileys Pairing Code",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
