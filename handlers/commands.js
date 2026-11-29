@@ -2,41 +2,37 @@ const fs = require('fs');
 const config = require('../config');
 const dbHelper = require('../database');
 
-const activeKillerIncidents = new Map();
+// تخزين الحوادث لتجنب تكرار رسالة التقرير عند إرسال عدة جهات اتصال في نفس اللحظة
+const killerIncidents = new Map();
 const unlockTimers = new Map();
 const botSentMessageIds = new Set();
 
 function extractNumber(jid) {
   if (!jid) return '';
-  return jid.split(':')[0].split('@')[0].replace(/\D/g, '');
+  return String(jid).split(':')[0].split('@')[0].replace(/\D/g, '');
 }
 
 function normalizeJid(jid) {
   if (!jid) return '';
+  if (String(jid).endsWith('@lid')) return String(jid).split(':')[0];
   const num = extractNumber(jid);
-  return num ? `${num}@s.whatsapp.net` : jid;
+  return num ? `${num}@s.whatsapp.net` : String(jid);
 }
 
 function isOwner(msg, senderJid, sock) {
+  if (msg?.key?.fromMe) return true;
+
   const botIdNum = extractNumber(sock?.user?.id);
   const botLidNum = extractNumber(sock?.user?.lid);
   const senderNum = extractNumber(senderJid);
   const participantNum = extractNumber(msg?.key?.participant);
 
-  if (msg?.key?.fromMe) {
-    return true;
-  }
-
-  if (
+  return (
     config.owners.includes(senderNum) ||
     config.owners.includes(participantNum) ||
     (botIdNum && senderNum === botIdNum) ||
     (botLidNum && senderNum === botLidNum)
-  ) {
-    return true;
-  }
-
-  return false;
+  );
 }
 
 function getBannerBuffer() {
@@ -60,16 +56,17 @@ function formatDecoratedMessage(title, bodyLines = []) {
   ].join('\n');
 }
 
-async function sendBotMessage(sock, jid, content, options = {}) {
-  const sent = await sock.sendMessage(jid, content, options);
-  if (sent?.key?.id) {
-    botSentMessageIds.add(sent.key.id);
-    if (botSentMessageIds.size > 500) {
-      const firstKey = botSentMessageIds.values().next().value;
-      botSentMessageIds.delete(firstKey);
+function sendBotMessage(sock, jid, content, options = {}) {
+  return sock.sendMessage(jid, content, options).then((sent) => {
+    if (sent?.key?.id) {
+      botSentMessageIds.add(sent.key.id);
+      if (botSentMessageIds.size > 400) {
+        const firstKey = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(firstKey);
+      }
     }
-  }
-  return sent;
+    return sent;
+  });
 }
 
 function extractContactsFromMessage(msg) {
@@ -77,125 +74,108 @@ function extractContactsFromMessage(msg) {
   if (!m) return [];
 
   const contacts = [];
-
   if (m.contactMessage) {
-    contacts.push({
-      displayName: m.contactMessage.displayName || 'جهة اتصال',
-      vcard: m.contactMessage.vcard || ''
-    });
+    contacts.push(m.contactMessage);
   }
-
-  if (m.contactsArrayMessage && Array.isArray(m.contactsArrayMessage.contacts)) {
-    for (const c of m.contactsArrayMessage.contacts) {
-      contacts.push({
-        displayName: c.displayName || 'جهة اتصال',
-        vcard: c.vcard || ''
-      });
-    }
+  if (Array.isArray(m.contactsArrayMessage?.contacts)) {
+    contacts.push(...m.contactsArrayMessage.contacts);
   }
-
   return contacts;
 }
 
 /**
- * أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب تُعتبر مشمولة بوضع السفاح
+ * فحص سريع لاكتشاف ما إذا كان الحساب مرتبطاً ببوت أو يظهر عليه مؤشرات حساب بوت/جهاز مرتبط
  */
-function shouldTriggerKillerForContact(contact) {
-  return Boolean(contact);
-}
+async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
+  const num = extractNumber(targetJid);
+  if (!num) return false;
 
-async function executeKillerProtocol(sock, groupJid, offenderJid, batchMessages, logFn) {
-  const incidentKey = `${groupJid}:${extractNumber(offenderJid)}`;
-  const existing = activeKillerIncidents.get(incidentKey);
-
-  if (existing) {
-    existing.messagesToDelete.push(...batchMessages);
-    return;
-  }
-
-  const incident = {
-    offenderJid,
-    messagesToDelete: [...batchMessages],
-    startedAt: Date.now(),
-    reported: false
-  };
-  activeKillerIncidents.set(incidentKey, incident);
-
-  // 1. استجابة فورية من أول جهة اتصال: طرد المرسل + قفل القروب
-  try {
-    await sock.groupParticipantsUpdate(groupJid, [offenderJid], 'remove');
-  } catch (err) {
-    logFn('WARN', `تعذر طرد المرسل ${extractNumber(offenderJid)} في ${groupJid}: ${err.message}`);
-  }
+  const isLid = String(rawParticipant || targetJid).endsWith('@lid');
+  let score = isLid ? 1 : 0;
 
   try {
-    await sock.groupSettingUpdate(groupJid, 'announcement');
-  } catch (err) {
-    logFn('WARN', `تعذر إغلاق القروب ${groupJid}: ${err.message}`);
-  }
+    const [waResult, statusResult, bizResult] = await Promise.all([
+      sock.onWhatsApp(num).catch(() => []),
+      sock.fetchStatus(normalizeJid(targetJid)).catch(() => null),
+      sock.getBusinessProfile(normalizeJid(targetJid)).catch(() => null)
+    ]);
 
-  // منح مهلة قصيرة جداً (350ms) لتجميع أي جهات اتصال أخرى أُرسلت في نفس الدفعة وحذفها جميعاً
-  setTimeout(async () => {
-    const current = activeKillerIncidents.get(incidentKey);
-    activeKillerIncidents.delete(incidentKey);
-    if (!current) return;
-
-    const uniqueMap = new Map();
-    for (const item of current.messagesToDelete) {
-      if (item?.key?.id) {
-        uniqueMap.set(item.key.id, item.key);
-      }
+    const waInfo = Array.isArray(waResult) ? waResult[0] : null;
+    if (waInfo?.lid && String(waInfo.lid).endsWith('@lid')) {
+      score += 1;
     }
 
-    for (const key of uniqueMap.values()) {
-      try {
-        await sock.sendMessage(groupJid, { delete: key });
-      } catch (_) {}
+    const statusText = String(statusResult?.status || '').toLowerCase();
+    const botPatterns = [
+      /\bbot\b/i,
+      /بوت/,
+      /baileys/i,
+      /\bmd\b/i,
+      /\bapi\b/i,
+      /auto\s*reply/i,
+      /واي\s*فاي\s*بوت/,
+      /termux/i,
+      /hosting/i
+    ];
+
+    if (botPatterns.some((rx) => rx.test(statusText))) {
+      score += 2;
     }
 
-    if (!current.reported) {
-      current.reported = true;
-      const offenderNum = extractNumber(offenderJid);
-      const deletedCount = uniqueMap.size;
-
-      const reportText = formatDecoratedMessage('تمت مكافحة التبنيد بنجاح', [
-        `🛡️ *النظام:* وضع السفاح الدفاعي`,
-        `👤 *المطرود:* @${offenderNum}`,
-        `🗑️ *جهات الاتصال المحذوفة:* ${deletedCount}`,
-        `🔒 *حالة القروب:* مغلق لمدة دقيقة كاملة ثم يُفتح تلقائياً`
-      ]);
-
-      await sendBotMessage(sock, groupJid, {
-        text: reportText,
-        mentions: [offenderJid]
-      }).catch(() => {});
+    if (bizResult?.wid) {
+      score += 1;
     }
+  } catch (_) {}
 
-    if (unlockTimers.has(groupJid)) {
-      clearTimeout(unlockTimers.get(groupJid));
-    }
-
-    const timer = setTimeout(async () => {
-      unlockTimers.delete(groupJid);
-      try {
-        await sock.groupSettingUpdate(groupJid, 'not_announcement');
-        const reopenText = formatDecoratedMessage('إعادة فتح القروب', [
-          `🔓 *الحالة:* تم فتح الدردشة بعد انتهاء مدة التأمين (دقيقة واحدة)`,
-          `✨ *النتيجة:* القروب آمن الآن`
-        ]);
-        await sendBotMessage(sock, groupJid, { text: reopenText });
-      } catch (err) {
-        logFn('WARN', `تعذر إعادة فتح القروب ${groupJid}: ${err.message}`);
-      }
-    }, config.lockDurationMs);
-
-    unlockTimers.set(groupJid, timer);
-  }, 350);
+  return score >= 2;
 }
 
+/**
+ * معالجة طلب الانضمام (Request) إلى القروب
+ */
+async function handleGroupJoinRequest(sock, requestEvent, logFn) {
+  const groupJid = requestEvent?.id || requestEvent?.jid;
+  const participant = requestEvent?.participant;
+  if (!groupJid?.endsWith('@g.us') || !participant) return;
+
+  const groupCfg = dbHelper.getGroupConfig(groupJid);
+  if (!groupCfg) return;
+
+  const targetJid = normalizeJid(participant);
+  const num = extractNumber(targetJid);
+  if (!num || config.owners.includes(num)) return;
+
+  const suspiciousBot = await checkIfLinkedBot(sock, targetJid, participant);
+  if (!suspiciousBot) return;
+
+  logFn('DETECT', `كشاف رصد طلب انضمام (Request) لحساب مرتبط ببوت: ${num} في ${groupJid}`);
+
+  if (groupCfg.detectorMode === 'kick') {
+    // رفض طلب الانضمام فوراً إن أمكن وإرسال إنذار
+    if (typeof sock.groupRequestParticipantsUpdate === 'function') {
+      await sock.groupRequestParticipantsUpdate(groupJid, [participant], 'reject').catch(() => {});
+    }
+    const msgText = formatDecoratedMessage('إنذار ريكويست بوت — نظام الكشاف', [
+      `🚨 *الرقم:* @${num}`,
+      `🤖 *السبب:* طلب انضمام من حساب مرتبط ببوت`,
+      `⛔ *الإجراء:* تم رفض الطلب وإنذار القروب`
+    ]);
+    await sendBotMessage(sock, groupJid, { text: msgText, mentions: [targetJid] }).catch(() => {});
+  } else {
+    const warnText = formatDecoratedMessage('تنبيه ريكويست بوت (الطرد متوقف)', [
+      `⚠️ *تنبيه:* يوجد طلب انضمام من رقم @${num} مرتبط ببوت`,
+      `ℹ️ *الحالة:* وضع الطرد متوقف حالياً، القرار بيدك عند القبول`
+    ]);
+    await sendBotMessage(sock, groupJid, { text: warnText, mentions: [targetJid] }).catch(() => {});
+  }
+}
+
+/**
+ * مراقبة دخول الأعضاء (خصوصاً بعد قبول الريكويست)
+ */
 async function handleGroupParticipantsUpdate(sock, update, logFn) {
-  const { id: groupJid, participants, action } = update;
-  if (action !== 'add' || !groupJid?.endsWith('@g.us')) return;
+  const { id: groupJid, participants, action } = update || {};
+  if (action !== 'add' || !groupJid?.endsWith('@g.us') || !Array.isArray(participants)) return;
 
   const groupCfg = dbHelper.getGroupConfig(groupJid);
   if (!groupCfg) return;
@@ -205,53 +185,127 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
     const num = extractNumber(pJid);
     if (!num || config.owners.includes(num)) continue;
 
-    let hasLinkedBot = false;
-    try {
-      const statusRes = await sock.fetchStatus(pJid).catch(() => null);
-      const businessRes = await sock.getBusinessProfile(pJid).catch(() => null);
-      const statusText = (statusRes?.status || '').toLowerCase();
-      const botKeywords = ['bot', 'بوت', 'baileys', 'md', 'api', 'auto', 'واي فاي بوت'];
-      if (botKeywords.some((k) => statusText.includes(k)) || businessRes?.wid) {
-        hasLinkedBot = true;
-      }
-    } catch (_) {}
+    const hasLinkedBot = await checkIfLinkedBot(sock, pJid, participant);
+    if (!hasLinkedBot) continue;
 
-    if (hasLinkedBot) {
-      logFn('DETECT', `كشاف رصد حساب مرتبط ببوت: ${num} في القروب ${groupJid}`);
+    logFn('DETECT', `كشاف رصد دخول عضو مرتبط ببوت: ${num} في القروب ${groupJid}`);
 
-      if (groupCfg.detectorMode === 'kick') {
-        const kickMsg = formatDecoratedMessage('إنذار وطرد — نظام الكشاف', [
-          `🚨 *المخالف:* @${num}`,
-          `🤖 *السبب:* الحساب مرتبط ببوت`,
-          `🔨 *الإجراء:* تم الطرد فوراً لحماية القروب`
-        ]);
-        await sendBotMessage(sock, groupJid, { text: kickMsg, mentions: [pJid] }).catch(() => {});
-        await sock.groupParticipantsUpdate(groupJid, [pJid], 'remove').catch(() => {});
-      } else {
-        const warnMsg = formatDecoratedMessage('تنبيه الكشاف (الطرد متوقف)', [
-          `⚠️ *تنبيه:* يوجد عضو جديد @${num} مرتبط ببوت`,
-          `ℹ️ *ملاحظة:* وضع الطرد متوقف حالياً، يرجى مراجعة الحساب`
-        ]);
-        await sendBotMessage(sock, groupJid, { text: warnMsg, mentions: [pJid] }).catch(() => {});
-      }
+    if (groupCfg.detectorMode === 'kick') {
+      const kickMsg = formatDecoratedMessage('إنذار وطرد — نظام الكشاف', [
+        `🚨 *المخالف:* @${num}`,
+        `🤖 *السبب:* الحساب مرتبط ببوت`,
+        `🔨 *الإجراء:* تم الطرد فوراً لحماية القروب`
+      ]);
+      // الطرد أولاً ثم إرسال رسالة الإنذار بأقصى سرعة
+      await sock.groupParticipantsUpdate(groupJid, [pJid], 'remove').catch(() => {});
+      await sendBotMessage(sock, groupJid, { text: kickMsg, mentions: [pJid] }).catch(() => {});
+    } else {
+      const warnMsg = formatDecoratedMessage('تنبيه الكشاف (الطرد متوقف)', [
+        `⚠️ *تنبيه:* دخل عضو جديد @${num} مرتبط ببوت`,
+        `ℹ️ *ملاحظة:* وضع الطرد متوقف حالياً، تم التنبيه فقط`
+      ]);
+      await sendBotMessage(sock, groupJid, { text: warnMsg, mentions: [pJid] }).catch(() => {});
     }
+  }
+}
+
+/**
+ * تنفيذ وضع السفاح:
+ * 1) طرد الشخص فوراً
+ * 2) حذف كل جهات الاتصال
+ * 3) قفل القروب
+ * 4) رسالة تقرير واحدة فقط
+ * 5) فتح القروب بعد دقيقة كاملة
+ */
+async function executeKillerFast(sock, groupJid, offenderJid, msg, logFn) {
+  const offenderNum = extractNumber(offenderJid);
+  const incidentKey = `${groupJid}:${offenderNum}`;
+  let incident = killerIncidents.get(incidentKey);
+
+  const isFirstInBatch = !incident;
+  if (isFirstInBatch) {
+    incident = {
+      offenderJid,
+      msgKeys: new Map(),
+      reported: false,
+      locked: false
+    };
+    killerIncidents.set(incidentKey, incident);
+
+    // الخطوة 1: الطرد فوراً كأول خطوة قبل أي شيء آخر
+    sock.groupParticipantsUpdate(groupJid, [offenderJid], 'remove').catch((err) => {
+      logFn('WARN', `فشل الطرد الفوري للرقم ${offenderNum}: ${err.message}`);
+    });
+
+    // الخطوة 3: قفل القروب فوراً
+    sock
+      .groupSettingUpdate(groupJid, 'announcement')
+      .then(() => {
+        incident.locked = true;
+      })
+      .catch((err) => {
+        logFn('WARN', `فشل قفل القروب ${groupJid}: ${err.message}`);
+      });
+
+    // جدولة فتح القروب بعد دقيقة كاملة
+    if (unlockTimers.has(groupJid)) {
+      clearTimeout(unlockTimers.get(groupJid));
+    }
+    const timer = setTimeout(() => {
+      unlockTimers.delete(groupJid);
+      sock
+        .groupSettingUpdate(groupJid, 'not_announcement')
+        .then(() => {
+          const reopenText = formatDecoratedMessage('إعادة فتح القروب', [
+            `🔓 *الحالة:* تم فتح الدردشة بعد انتهاء دقيقة التأمين`,
+            `✨ *النتيجة:* القروب مفتوح الآن`
+          ]);
+          return sendBotMessage(sock, groupJid, { text: reopenText });
+        })
+        .catch(() => {});
+    }, config.lockDurationMs);
+    unlockTimers.set(groupJid, timer);
+
+    // إرسال رسالة التقرير مرة واحدة فقط بعد ثانية واحدة من بدء الهجوم لضمان شمول عدد الجهات المحذوفة
+    setTimeout(() => {
+      const current = killerIncidents.get(incidentKey);
+      killerIncidents.delete(incidentKey);
+      if (!current || current.reported) return;
+      current.reported = true;
+
+      const reportText = formatDecoratedMessage('تمت مكافحة التبنيد بنجاح', [
+        `🗡️ *النظام:* وضع السفاح السريع`,
+        `👤 *المطرود:* @${offenderNum}`,
+        `🗑️ *جهات الاتصال المحذوفة:* ${current.msgKeys.size}`,
+        `🔒 *القروب:* مغلق لمدة دقيقة ثم يُفتح تلقائياً`
+      ]);
+
+      sendBotMessage(sock, groupJid, {
+        text: reportText,
+        mentions: [offenderJid]
+      }).catch(() => {});
+    }, 900);
+  }
+
+  // الخطوة 2: تسجيل وحذف جهة الاتصال فوراً
+  if (msg?.key?.id && !incident.msgKeys.has(msg.key.id)) {
+    incident.msgKeys.set(msg.key.id, msg.key);
+    sock.sendMessage(groupJid, { delete: msg.key }).catch(() => {});
   }
 }
 
 async function handleIncomingMessage(sock, msg, logFn) {
   if (!msg?.message) return;
-
   if (msg.key?.id && botSentMessageIds.has(msg.key.id)) return;
+
+  const remoteJid = msg.key.remoteJid;
+  if (!remoteJid?.endsWith('@g.us')) return;
 
   const unwrapped =
     msg.message.ephemeralMessage?.message ||
     msg.message.viewOnceMessage?.message ||
     msg.message.viewOnceMessageV2?.message ||
     msg.message;
-
-  const remoteJid = msg.key.remoteJid;
-  const isGroup = remoteJid?.endsWith('@g.us');
-  if (!isGroup) return;
 
   const rawSender = msg.key.participant || msg.participant || remoteJid;
   const senderNum = extractNumber(rawSender);
@@ -268,50 +322,46 @@ async function handleIncomingMessage(sock, msg, logFn) {
 
   logFn(
     'READ',
-    `تم قراءة رسالة من ${senderNum || 'المالك'} في قروب ${remoteJid}${trimmed ? ` | النص: "${trimmed.slice(0, 40)}"` : ''}`
+    `تم قراءة رسالة من ${senderNum || 'المالك'} في ${remoteJid}${trimmed ? ` | "${trimmed.slice(0, 35)}"` : ''}`
   );
 
-  // فحص أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب
+  // فحص أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب -> وضع السفاح الفوري
   const contacts = extractContactsFromMessage({ message: unwrapped });
-  if (contacts.length > 0 && dbHelper.isGroupInstalled(remoteJid)) {
-    const hasContact = contacts.some(shouldTriggerKillerForContact);
-    if (hasContact && !ownerAuthorized) {
-      logFn('KILLER', `رصد إرسال جهة اتصال (${contacts.length}) من ${senderNum} في ${remoteJid}`);
-      await executeKillerProtocol(sock, remoteJid, normalizeJid(rawSender), [msg], logFn);
-      return;
-    }
+  if (contacts.length > 0 && dbHelper.isGroupInstalled(remoteJid) && !ownerAuthorized) {
+    logFn('KILLER', `سفاح: رصد جهة اتصال من ${senderNum} في ${remoteJid}`);
+    await executeKillerFast(sock, remoteJid, normalizeJid(rawSender), msg, logFn);
+    return;
   }
 
   if (!trimmed.startsWith(config.prefix)) return;
+  if (!ownerAuthorized) {
+    logFn('WARN', `محاولة أمر غير مصرح بها من ${senderNum}`);
+    return;
+  }
 
   const withoutPrefix = trimmed.slice(config.prefix.length).trim();
   const [rawCmd, ...args] = withoutPrefix.split(/\s+/);
   const cmd = (rawCmd || '').toLowerCase();
 
-  if (!ownerAuthorized) {
-    logFn('WARN', `محاولة استخدام أمر (${cmd}) من غير المصرح لهم: ${senderNum}`);
-    return;
-  }
-
-  // أمر ¿اوامر
+  // ¿اوامر
   if (cmd === 'اوامر' || cmd === 'أوامر' || cmd === 'commands' || cmd === 'menu') {
     const commandsList = formatDecoratedMessage('قائمة أوامر البوت الكاملة', [
       `📌 *${config.prefix}تنصيب* — ربط البوت بهذا القروب وتفعيل عمله فيه`,
       `🛑 *${config.prefix}الغاء_تنصيب* — فصل البوت وإيقاف عمله في هذا القروب`,
       `🔍 *${config.prefix}فحص* — فحص حالة الاتصال والقروبات المنصبة حالياً`,
-      `🔭 *${config.prefix}كشاف* — رصد الحسابات المرتبطة ببوت (طرد أو تنبيه)`,
-      `   ↳ *${config.prefix}كشاف تشغيل* — تفعيل الطرد مع رسالة الإنذار`,
-      `   ↳ *${config.prefix}كشاف اطفاء* — إيقاف الطرد والاكتفاء بالتنبيه فقط`,
-      `🗡️ *${config.prefix}سفاح* — تفعيل/تأكيد درع مكافحة جهات الاتصال`,
-      `📜 *${config.prefix}اوامر* — عرض هذه القائمة الكاملة للأوامر`
+      `🔭 *${config.prefix}كشاف* — فحص الريكويست والداخلين المرتبطين ببوت`,
+      `   ↳ *${config.prefix}كشاف تشغيل* — رفض/طرد مع إنذار`,
+      `   ↳ *${config.prefix}كشاف اطفاء* — تنبيه فقط بدون طرد`,
+      `🗡️ *${config.prefix}سفاح* — درع الطرد الفوري وحذف جهات الاتصال`,
+      `📜 *${config.prefix}اوامر* — عرض هذه القائمة`
     ]);
 
     await sendBotMessage(sock, remoteJid, { text: commandsList }, { quoted: msg });
-    logFn('CMD', `تم عرض قائمة الأوامر في ${remoteJid}`);
+    logFn('CMD', `عرض الأوامر في ${remoteJid}`);
     return;
   }
 
-  // 1. أمر ¿تنصيب
+  // ¿تنصيب
   if (cmd === 'تنصيب') {
     const added = dbHelper.installGroup(remoteJid);
     const banner = getBannerBuffer();
@@ -320,7 +370,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
       [
         `📌 *القروب:* مفعّل ضمن قائمة الحماية`,
         `🛡️ *الوضع:* البوت يعمل حصراً في القروبات المنصبة`,
-        `📜 *لعرض الأوامر:* اكتب ${config.prefix}اوامر`
+        `📜 *الأوامر:* اكتب ${config.prefix}اوامر`
       ]
     );
 
@@ -329,15 +379,13 @@ async function handleIncomingMessage(sock, msg, logFn) {
     } else {
       await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
     }
-    logFn('CMD', `تم تنصيب البوت في ${remoteJid}`);
+    logFn('CMD', `تنصيب في ${remoteJid}`);
     return;
   }
 
-  if (!dbHelper.isGroupInstalled(remoteJid)) {
-    return;
-  }
+  if (!dbHelper.isGroupInstalled(remoteJid)) return;
 
-  // 2. أمر ¿الغاء_تنصيب
+  // ¿الغاء_تنصيب
   if (cmd === 'الغاء_تنصيب' || cmd === 'إلغاء_تنصيب' || cmd === 'الغاء-تنصيب') {
     dbHelper.uninstallGroup(remoteJid);
     const replyText = formatDecoratedMessage('تم إلغاء التنصيب', [
@@ -345,11 +393,11 @@ async function handleIncomingMessage(sock, msg, logFn) {
       `💤 *الوضع:* لن يستجيب لأي نشاط هنا حتى يتم تنصيبه مجدداً`
     ]);
     await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-    logFn('CMD', `تم إلغاء التنصيب في ${remoteJid}`);
+    logFn('CMD', `إلغاء تنصيب في ${remoteJid}`);
     return;
   }
 
-  // 3. أمر ¿فحص
+  // ¿فحص
   if (cmd === 'فحص') {
     const installedList = dbHelper.getInstalledGroups();
     const currentCfg = dbHelper.getGroupConfig(remoteJid);
@@ -365,40 +413,40 @@ async function handleIncomingMessage(sock, msg, logFn) {
     }
 
     const replyText = formatDecoratedMessage('تقرير فحص حالة البوت', [
-      `🟢 *حالة الاتصال:* متصل ويعمل بكفاءة (24/7)`,
+      `🟢 *الاتصال:* متصل ويعمل بكفاءة (24/7)`,
       `📍 *هذا القروب:* منصوب ومفعّل`,
-      `🔭 *وضع الكشاف هنا:* ${currentCfg?.detectorMode === 'kick' ? 'طرد + إنذار' : 'تنبيه فقط (الطرد متوقف)'}`,
+      `🔭 *الكشاف هنا:* ${currentCfg?.detectorMode === 'kick' ? 'طرد + إنذار' : 'تنبيه فقط (الطرد متوقف)'}`,
       `🗂️ *عدد القروبات المربوطة:* ${installedList.length}`,
       ...(groupNames.length ? ['📋 *القروبات المربوطة:*', ...groupNames] : [])
     ]);
 
     await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-    logFn('CMD', `تم تنفيذ أمر الفحص في ${remoteJid}`);
+    logFn('CMD', `فحص في ${remoteJid}`);
     return;
   }
 
-  // 4. أمر ¿كشاف
+  // ¿كشاف
   if (cmd === 'كشاف') {
     const sub = (args[0] || '').toLowerCase();
-    if (sub === 'اطفاء' || sub === 'إطفاء' || sub === 'ايقاف' || sub === 'إيقاف' || sub === 'off') {
+    if (['اطفاء', 'إطفاء', 'ايقاف', 'إيقاف', 'off'].includes(sub)) {
       dbHelper.setDetectorMode(remoteJid, 'warn');
       const replyText = formatDecoratedMessage('تحديث نظام الكشاف', [
         `🔭 *وضع الطرد:* متوقف (إطفاء)`,
-        `🔔 *الآلية:* سيتم تنبيهك فقط عند دخول شخص رابط بوت دون طرده`
+        `🔔 *الآلية:* تنبيهك فقط عند رصد ريكويست أو دخول حساب مرتبط ببوت`
       ]);
       await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-      logFn('CMD', `تم إطفاء طرد الكشاف في ${remoteJid}`);
+      logFn('CMD', `إطفاء طرد الكشاف في ${remoteJid}`);
       return;
     }
 
-    if (sub === 'تشغيل' || sub === 'on') {
+    if (['تشغيل', 'on'].includes(sub)) {
       dbHelper.setDetectorMode(remoteJid, 'kick');
       const replyText = formatDecoratedMessage('تحديث نظام الكشاف', [
         `🔭 *وضع الطرد:* مُفعّل (تشغيل)`,
-        `⚡ *الآلية:* طرد فوري + رسالة إنذار لأي حساب مرتبط ببوت`
+        `⚡ *الآلية:* رفض/طرد فوري مع إنذار لأي حساب مرتبط ببوت`
       ]);
       await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-      logFn('CMD', `تم تشغيل طرد الكشاف في ${remoteJid}`);
+      logFn('CMD', `تشغيل طرد الكشاف في ${remoteJid}`);
       return;
     }
 
@@ -408,26 +456,26 @@ async function handleIncomingMessage(sock, msg, logFn) {
         : 'متوقف (تنبيه فقط)';
     const helpText = formatDecoratedMessage('إعدادات أمر الكشاف', [
       `📌 *الحالة الحالية:* ${currentMode}`,
-      `✅ *لتشغيل الطرد:* ${config.prefix}كشاف تشغيل`,
-      `🔕 *لإطفاء الطرد (تنبيه فقط):* ${config.prefix}كشاف اطفاء`
+      `✅ *تشغيل الطرد:* ${config.prefix}كشاف تشغيل`,
+      `🔕 *إطفاء الطرد (تنبيه فقط):* ${config.prefix}كشاف اطفاء`
     ]);
     await sendBotMessage(sock, remoteJid, { text: helpText }, { quoted: msg });
     return;
   }
 
-  // 5. أمر ¿سفاح
+  // ¿سفاح
   if (cmd === 'سفاح') {
     const replyText = formatDecoratedMessage('تفعيل وضع السفاح', [
       `🗡️ *الحالة:* جاهز ومفعّل بأقصى سرعة`,
-      `⚡ *آلية العمل:* رصد فوري لأول جهة اتصال، طرد المرسل، حذف جميع جهات الاتصال، وقفل القروب لمدة دقيقة كاملة ثم فتحه تلقائياً`,
-      `📩 *التقارير:* رسالة واحدة جامعة بعد إتمام العملية`
+      `⚡ *الترتيب:* طرد فوري أولاً > حذف كل جهات الاتصال > قفل القروب > تقرير واحد > فتح بعد دقيقة`
     ]);
     await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-    logFn('CMD', `تم تأكيد تفعيل وضع السفاح في ${remoteJid}`);
+    logFn('CMD', `تفعيل سفاح في ${remoteJid}`);
   }
 }
 
 module.exports = {
   handleIncomingMessage,
-  handleGroupParticipantsUpdate
+  handleGroupParticipantsUpdate,
+  handleGroupJoinRequest
 };
