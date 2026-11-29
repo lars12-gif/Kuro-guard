@@ -8,7 +8,8 @@ const pino = require('pino');
 const config = require('./config');
 const {
   handleIncomingMessage,
-  handleGroupParticipantsUpdate
+  handleGroupParticipantsUpdate,
+  handleGroupJoinRequest
 } = require('./handlers/commands');
 
 function logEvent(type, message) {
@@ -90,7 +91,7 @@ async function startBot() {
 
       if (shouldReconnect) {
         logEvent('RECONNECT', `انقطع الاتصال مؤقتاً (رمز: ${statusCode || 'غير معروف'})، جاري إعادة الاتصال...`);
-        setTimeout(() => startBot(), 3000);
+        setTimeout(() => startBot(), 2500);
       } else {
         logEvent('WARN', `تم تسجيل الخروج من الجلسة. احذف مجلد session_auth وأعد الربط.`);
       }
@@ -101,22 +102,24 @@ async function startBot() {
     if (!['notify', 'append'].includes(type) || !Array.isArray(messages)) return;
 
     for (const msg of messages) {
-      try {
-        await handleIncomingMessage(sock, msg, logEvent);
-      } catch (err) {
+      handleIncomingMessage(sock, msg, logEvent).catch((err) => {
         if (!/bad mac|decrypt/i.test(err?.message || '')) {
           logEvent('WARN', `خطأ أثناء معالجة رسالة: ${err.message}`);
         }
-      }
+      });
     }
   });
 
   sock.ev.on('group-participants.update', async (update) => {
-    try {
-      await handleGroupParticipantsUpdate(sock, update, logEvent);
-    } catch (err) {
+    handleGroupParticipantsUpdate(sock, update, logEvent).catch((err) => {
       logEvent('WARN', `خطأ في مراقبة الأعضاء: ${err.message}`);
-    }
+    });
+  });
+
+  sock.ev.on('group.join-request', async (requestEvent) => {
+    handleGroupJoinRequest(sock, requestEvent, logEvent).catch((err) => {
+      logEvent('WARN', `خطأ في مراقبة طلبات الانضمام: ${err.message}`);
+    });
   });
 }
 
