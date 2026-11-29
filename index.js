@@ -11,7 +11,6 @@ const {
   handleGroupParticipantsUpdate
 } = require('./handlers/commands');
 
-// سجل منظم خالٍ من رسائل Bad MAC المزعجة
 function logEvent(type, message) {
   const time = new Date().toLocaleTimeString('ar-IQ', { hour12: false });
   const icons = {
@@ -29,12 +28,11 @@ function logEvent(type, message) {
   console.log(`[${time}] ${icon} [${type}] ${message}`);
 }
 
-// فلترة أخطاء فك التشفير والـ Bad MAC في المخرجات القياسية
 const originalConsoleError = console.error;
 console.error = (...args) => {
   const text = args.map((a) => (typeof a === 'string' ? a : a?.message || '')).join(' ');
   if (/bad mac|mac error|failed to decrypt|session error/i.test(text)) {
-    return; // تجاهل رسائل Bad MAC المزعجة
+    return;
   }
   originalConsoleError.apply(console, args);
 };
@@ -45,7 +43,6 @@ async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('./session_auth');
   const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
 
-  // مستوى اللوق silent يمنع طباعة أخطاء Bad MAC الداخلية من مكتبة libsignal
   const logger = pino({ level: 'silent' });
 
   const sock = makeWASocket({
@@ -58,7 +55,6 @@ async function startBot() {
     syncFullHistory: false
   });
 
-  // طلب رمز الاقتران إذا لم يكن الحساب مسجلاً مسبقاً
   if (!sock.authState.creds.registered) {
     const cleanPhone = (config.botPhoneNumber || '').replace(/\D/g, '');
     if (!cleanPhone || cleanPhone.includes('X')) {
@@ -102,7 +98,7 @@ async function startBot() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify' || !Array.isArray(messages)) return;
+    if (!['notify', 'append'].includes(type) || !Array.isArray(messages)) return;
 
     for (const msg of messages) {
       try {
