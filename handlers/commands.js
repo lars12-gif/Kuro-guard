@@ -83,28 +83,24 @@ function extractContactsFromMessage(msg) {
 }
 
 /**
- * فحص سريع لاكتشاف ما إذا كان الحساب مرتبطاً ببوت أو يظهر عليه مؤشرات حساب بوت/جهاز مرتبط
+ * فحص سريع لاكتشاف الحسابات المرتبطة ببوت دون اعتبار واتساب للأعمال بوتاً
  */
 async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
   const num = extractNumber(targetJid);
   if (!num) return false;
 
   const isLid = String(rawParticipant || targetJid).endsWith('@lid');
-  let score = isLid ? 1 : 0;
+  let score = 0;
 
   try {
-    const [waResult, statusResult, bizResult] = await Promise.all([
+    const [waResult, statusResult] = await Promise.all([
       sock.onWhatsApp(num).catch(() => []),
-      sock.fetchStatus(normalizeJid(targetJid)).catch(() => null),
-      sock.getBusinessProfile(normalizeJid(targetJid)).catch(() => null)
+      sock.fetchStatus(normalizeJid(targetJid)).catch(() => null)
     ]);
 
     const waInfo = Array.isArray(waResult) ? waResult[0] : null;
-    if (waInfo?.lid && String(waInfo.lid).endsWith('@lid')) {
-      score += 1;
-    }
-
     const statusText = String(statusResult?.status || '').toLowerCase();
+
     const botPatterns = [
       /\bbot\b/i,
       /بوت/,
@@ -121,7 +117,10 @@ async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
       score += 2;
     }
 
-    if (bizResult?.wid) {
+    if (
+      (isLid || (waInfo?.lid && String(waInfo.lid).endsWith('@lid'))) &&
+      /bot|بوت|baileys|md|api/i.test(statusText)
+    ) {
       score += 1;
     }
   } catch (_) {}
