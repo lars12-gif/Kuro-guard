@@ -5,6 +5,8 @@ const dbHelper = require('../database');
 const killerIncidents = new Map();
 const unlockTimers = new Map();
 const botSentMessageIds = new Set();
+// تتبع وقت دخول الأعضاء الجدد لرصد الردود الآلية السريعة
+const recentJoins = new Map();
 
 function extractNumber(jid) {
   if (!jid) return '';
@@ -83,24 +85,33 @@ function extractContactsFromMessage(msg) {
 }
 
 /**
- * فحص سريع لاكتشاف الحسابات المرتبطة ببوت دون اعتبار واتساب للأعمال بوتاً
+ * كشف الحسابات المرتبطة ببوت عبر فحص الأجهزة المرتبطة (USyncDevices) + البايو،
+ * مع تجاهل واتساب للأعمال تماماً.
  */
 async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
   const num = extractNumber(targetJid);
   if (!num) return false;
 
-  const isLid = String(rawParticipant || targetJid).endsWith('@lid');
-  let score = 0;
+  const cleanJid = `${num}@s.whatsapp.net`;
 
   try {
-    const [waResult, statusResult] = await Promise.all([
-      sock.onWhatsApp(num).catch(() => []),
-      sock.fetchStatus(normalizeJid(targetJid)).catch(() => null)
-    ]);
+    // 1. فحص الأجهزة المرتبطة بالحساب (Baileys / WhatsApp Web يظهر كـ device > 0)
+    if (typeof sock.getUSyncDevices === 'function') {
+      const devices = await sock.getUSyncDevices([cleanJid], true, false).catch(() => []);
+      if (Array.isArray(devices) && devices.length > 0) {
+        const hasCompanionDevice = devices.some((d) => {
+          const devId = typeof d === 'object' ? d.device : Number(String(d).split(':')[1]?.split('@')[0]);
+          return Number(devId) > 0;
+        });
+        if (hasCompanionDevice) {
+          return true;
+        }
+      }
+    }
 
-    const waInfo = Array.isArray(waResult) ? waResult[0] : null;
+    // 2. فحص البايو (Status) بحثاً عن مؤشرات بوت صريحة
+    const statusResult = await sock.fetchStatus(cleanJid).catch(() => null);
     const statusText = String(statusResult?.status || '').toLowerCase();
-
     const botPatterns = [
       /\bbot\b/i,
       /بوت/,
@@ -108,24 +119,66 @@ async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
       /\bmd\b/i,
       /\bapi\b/i,
       /auto\s*reply/i,
-      /واي\s*فاي\s*بوت/,
-      /termux/i,
-      /hosting/i
+      /termux/i
     ];
 
     if (botPatterns.some((rx) => rx.test(statusText))) {
-      score += 2;
+      return true;
     }
 
-    if (
-      (isLid || (waInfo?.lid && String(waInfo.lid).endsWith('@lid'))) &&
-      /bot|بوت|baileys|md|api/i.test(statusText)
-    ) {
-      score += 1;
+    // 3. فحص وجود رقم جهاز ضمن المعرف الخام (مثل 9647xxx:12@s.whatsapp.net)
+    const rawStr = String(rawParticipant || '');
+    const colonMatch = rawStr.match(/:(\d+)@/);
+    if (colonMatch && Number(colonMatch[1]) > 0) {
+      return true;
     }
   } catch (_) {}
 
-  return score >= 2;
+  return false;
+}
+
+/**
+ * كشف رسائل البوتات التفاعلية أو الردود الآلية السريعة فور الدخول
+ */
+function isBotMessageSignature(unwrapped, joinTimestamp) {
+  if (!unwrapped) return false;
+
+  // رسائل الأزرار والقوائم لا تُرسل إلا من بوتات
+  if (
+    unwrapped.buttonsMessage ||
+    unwrapped.listMessage ||
+    unwrapped.templateMessage ||
+    unwrapped.interactiveMessage
+  ) {
+    return true;
+  }
+
+  // إرسال رسالة خلال أقل من 1.5 ثانية من لحظة الدخول للقروب
+  if (joinTimestamp && Date.now() - joinTimestamp < 1500) {
+    return true;
+  }
+
+  return false;
+}
+
+async function applyDetectorAction(sock, groupJid, targetJid, num, detectorMode, reasonText, logFn) {
+  logFn('DETECT', `كشاف رصد بوت (${reasonText}): ${num} في ${groupJid}`);
+
+  if (detectorMode === 'kick') {
+    const kickMsg = formatDecoratedMessage('إنذار وطرد — نظام الكشاف', [
+      `🚨 *المخالف:* @${num}`,
+      `🤖 *السبب:* ${reasonText}`,
+      `🔨 *الإجراء:* تم الطرد فوراً لحماية القروب`
+    ]);
+    await sock.groupParticipantsUpdate(groupJid, [targetJid], 'remove').catch(() => {});
+    await sendBotMessage(sock, groupJid, { text: kickMsg, mentions: [targetJid] }).catch(() => {});
+  } else {
+    const warnMsg = formatDecoratedMessage('تنبيه الكشاف (الطرد متوقف)', [
+      `⚠️ *تنبيه:* العضو @${num} مرتبط ببوت (${reasonText})`,
+      `ℹ️ *ملاحظة:* وضع الطرد متوقف حالياً، تم التنبيه فقط`
+    ]);
+    await sendBotMessage(sock, groupJid, { text: warnMsg, mentions: [targetJid] }).catch(() => {});
+  }
 }
 
 /**
@@ -182,26 +235,21 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
     const num = extractNumber(pJid);
     if (!num || config.owners.includes(num)) continue;
 
+    // تسجيل لحظة الدخول لمراقبة أي رد آلي فوري
+    recentJoins.set(`${groupJid}:${num}`, Date.now());
+
     const hasLinkedBot = await checkIfLinkedBot(sock, pJid, participant);
     if (!hasLinkedBot) continue;
 
-    logFn('DETECT', `كشاف رصد دخول عضو مرتبط ببوت: ${num} في القروب ${groupJid}`);
-
-    if (groupCfg.detectorMode === 'kick') {
-      const kickMsg = formatDecoratedMessage('إنذار وطرد — نظام الكشاف', [
-        `🚨 *المخالف:* @${num}`,
-        `🤖 *السبب:* الحساب مرتبط ببوت`,
-        `🔨 *الإجراء:* تم الطرد فوراً لحماية القروب`
-      ]);
-      await sock.groupParticipantsUpdate(groupJid, [pJid], 'remove').catch(() => {});
-      await sendBotMessage(sock, groupJid, { text: kickMsg, mentions: [pJid] }).catch(() => {});
-    } else {
-      const warnMsg = formatDecoratedMessage('تنبيه الكشاف (الطرد متوقف)', [
-        `⚠️ *تنبيه:* دخل عضو جديد @${num} مرتبط ببوت`,
-        `ℹ️ *ملاحظة:* وضع الطرد متوقف حالياً، تم التنبيه فقط`
-      ]);
-      await sendBotMessage(sock, groupJid, { text: warnMsg, mentions: [pJid] }).catch(() => {});
-    }
+    await applyDetectorAction(
+      sock,
+      groupJid,
+      pJid,
+      num,
+      groupCfg.detectorMode,
+      'حساب مرتبط ببوت (جهاز إضافي/مؤشر بوت)',
+      logFn
+    );
   }
 }
 
@@ -320,9 +368,29 @@ async function handleIncomingMessage(sock, msg, logFn) {
     `تم قراءة رسالة من ${senderNum || 'المالك'} في ${remoteJid}${trimmed ? ` | "${trimmed.slice(0, 35)}"` : ''}`
   );
 
+  // فحص سلوك البوتات داخل القروب المنصّب (رسائل أزرار أو رد آلي فوري بعد الدخول)
+  const groupCfg = dbHelper.getGroupConfig(remoteJid);
+  if (groupCfg && !ownerAuthorized && senderNum) {
+    const joinKey = `${remoteJid}:${senderNum}`;
+    const joinedAt = recentJoins.get(joinKey);
+    if (isBotMessageSignature(unwrapped, joinedAt)) {
+      recentJoins.delete(joinKey);
+      await applyDetectorAction(
+        sock,
+        remoteJid,
+        normalizeJid(rawSender),
+        senderNum,
+        groupCfg.detectorMode,
+        'نشاط بوت آلي داخل القروب',
+        logFn
+      );
+      return;
+    }
+  }
+
   // أي جهة اتصال يرسلها عضو غير مالك في قروب منصّب -> وضع السفاح الفوري
   const contacts = extractContactsFromMessage({ message: unwrapped });
-  if (contacts.length > 0 && dbHelper.isGroupInstalled(remoteJid) && !ownerAuthorized) {
+  if (contacts.length > 0 && groupCfg && !ownerAuthorized) {
     logFn('KILLER', `سفاح: رصد جهة اتصال من ${senderNum} في ${remoteJid}`);
     await executeKillerFast(sock, remoteJid, normalizeJid(rawSender), msg, logFn);
     return;
@@ -471,6 +539,10 @@ async function handleIncomingMessage(sock, msg, logFn) {
 
 function clearCaches() {
   botSentMessageIds.clear();
+  const now = Date.now();
+  for (const [key, ts] of recentJoins.entries()) {
+    if (now - ts > 60000) recentJoins.delete(key);
+  }
   for (const [key, val] of killerIncidents.entries()) {
     if (val.reported) {
       killerIncidents.delete(key);
