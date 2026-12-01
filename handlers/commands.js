@@ -7,9 +7,11 @@ const unlockTimers = new Map();
 const botSentMessageIds = new Set();
 const recentJoins = new Map();
 const pendingEternalSessions = new Map();
+const botCheckCache = new Map();
 
 const WANO_TAG = '~*𝑾𝑨𝑵𝑶╎⊰⛩️⊱𝑲𝑰𝑵𝑮𝑫𝑶𝑴';
 const WANO_DIVIDER = '*𖤓━───⌬【 ⛩️ 】⌬───━𖤓*';
+const BOT_CHECK_TTL_MS = 2 * 60 * 1000;
 
 function extractNumber(jid) {
   if (!jid) return '';
@@ -162,6 +164,11 @@ async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
   const num = extractNumber(targetJid);
   if (!num) return false;
 
+  const cached = botCheckCache.get(num);
+  if (cached && Date.now() - cached.ts < BOT_CHECK_TTL_MS) {
+    return cached.result;
+  }
+
   const cleanJid = `${num}@s.whatsapp.net`;
   let score = 0;
 
@@ -216,7 +223,9 @@ async function checkIfLinkedBot(sock, targetJid, rawParticipant) {
     }
   } catch (_) {}
 
-  return score >= 2;
+  const result = score >= 2;
+  botCheckCache.set(num, { result, ts: Date.now() });
+  return result;
 }
 
 function isBotMessageSignature(unwrapped, joinTimestamp) {
@@ -353,14 +362,6 @@ async function handleGroupParticipantsUpdate(sock, update, logFn) {
   }
 }
 
-/**
- * وضع السفاح الفوري جداً:
- * 1) طرد فوراً
- * 2) قفل الشات فوراً
- * 3) حذف كل جهات الاتصال فوراً
- * 4) تقرير واحد فقط
- * 5) فتح القروب تلقائياً بعد دقيقة كاملة
- */
 function executeKillerFast(sock, groupJid, rawSender, offenderJid, msg, logFn) {
   const offenderNum = extractNumber(offenderJid) || extractNumber(rawSender);
   const incidentKey = `${groupJid}:${offenderNum || offenderJid}`;
@@ -455,12 +456,6 @@ async function handleIncomingMessage(sock, msg, logFn) {
     '';
 
   const trimmed = text.trim();
-
-  // قراءة كل الرسائل الواردة في جميع القروبات
-  logFn(
-    'READ',
-    `[${remoteJid}] ${senderNum || 'المالك'}: ${trimmed || '[رسالة/محتوى]'}`
-  );
 
   // السفاح الفوري لأي جهة اتصال (مباشرة أو مُعاد توجيهها) من غير المالك في قروب منصّب
   const contacts = extractContactsFromMessage(unwrapped);
@@ -675,6 +670,9 @@ function clearCaches() {
       killerIncidents.delete(key);
     }
   }
+  for (const [key, entry] of botCheckCache.entries()) {
+    if (now - entry.ts > BOT_CHECK_TTL_MS) botCheckCache.delete(key);
+  }
 }
 
 module.exports = {
@@ -683,3 +681,4 @@ module.exports = {
   handleGroupJoinRequest,
   clearCaches
 };
+
