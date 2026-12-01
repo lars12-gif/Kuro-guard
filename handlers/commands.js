@@ -456,32 +456,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
 
   const trimmed = text.trim();
 
-  // القروبات غير المنصّبة: لا يقرأ أي رسائل فيها إلا أمر ¿تنصيب من المالك
-  if (!groupCfg) {
-    if (ownerAuthorized && trimmed.startsWith(config.prefix)) {
-      const cmd = trimmed.slice(config.prefix.length).trim().split(/\s+/)[0]?.toLowerCase();
-      if (cmd === 'تنصيب') {
-        const added = dbHelper.installGroup(remoteJid);
-        const banner = getBannerBuffer();
-        const replyText = formatDecoratedMessage(
-          added ? 'تنصيب البوت' : 'البوت منصوب مسبقاً',
-          [
-            `*✦ الحالة 𖥔 ⟦${added ? 'تم التنصيب بنجاح' : 'منصوب مسبقاً'}⟧*`,
-            `*✦ القراءة 𖥔 ⟦يقرأ كل رسائل هذا القروب الآن⟧*`,
-            `*✦ الأوامر 𖥔 ⟦${config.prefix}اوامر⟧*`
-          ]
-        );
-        if (banner) {
-          await sendBotMessage(sock, remoteJid, { image: banner, caption: replyText }, { quoted: msg });
-        } else {
-          await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
-        }
-      }
-    }
-    return;
-  }
-
-  // القروب منصّب: قراءة كل رسائل القروب حرفياً وظهورها في اللوق
+  // قراءة كل الرسائل الواردة في جميع القروبات
   logFn(
     'READ',
     `[${remoteJid}] ${senderNum || 'المالك'}: ${trimmed || '[رسالة/محتوى]'}`
@@ -489,16 +464,16 @@ async function handleIncomingMessage(sock, msg, logFn) {
 
   // السفاح الفوري لأي جهة اتصال (مباشرة أو مُعاد توجيهها) من غير المالك في قروب منصّب
   const contacts = extractContactsFromMessage(unwrapped);
-  if (contacts.length > 0 && !ownerAuthorized) {
+  if (contacts.length > 0 && groupCfg && !ownerAuthorized) {
     logFn('KILLER', `سفاح فوري: جهة اتصال من ${senderNum} في ${remoteJid}`);
     executeKillerFast(sock, remoteJid, rawSender, normalizeJid(rawSender), msg, logFn);
     return;
   }
 
-  // وضع انتظار تسجيل المؤبدين بعد ¿مؤبد
+  // وضع انتظار تسجيل المؤبدين بعد "مؤبد في القروب المنصّب
   const sessionKey = `${remoteJid}:${senderNum || 'owner'}`;
   const pendingSession = pendingEternalSessions.get(sessionKey);
-  if (ownerAuthorized && pendingSession && Date.now() < pendingSession.expiresAt) {
+  if (groupCfg && ownerAuthorized && pendingSession && Date.now() < pendingSession.expiresAt) {
     if (!trimmed.startsWith(config.prefix)) {
       let extractedNums = [];
       if (contacts.length > 0) {
@@ -522,7 +497,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
   }
 
   // كشف النشاط الآلي الفوري لبوت داخل القروب المنصّب
-  if (!ownerAuthorized && senderNum) {
+  if (groupCfg && !ownerAuthorized && senderNum) {
     const joinKey = `${remoteJid}:${senderNum}`;
     const joinedAt = recentJoins.get(joinKey);
     if (isBotMessageSignature(unwrapped, joinedAt)) {
@@ -547,7 +522,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
   const [rawCmd, ...args] = withoutPrefix.split(/\s+/);
   const cmd = (rawCmd || '').toLowerCase();
 
-  // ¿اوامر
+  // "اوامر
   if (cmd === 'اوامر' || cmd === 'أوامر' || cmd === 'commands' || cmd === 'menu') {
     const commandsList = formatDecoratedMessage('قائمة الأوامر', [
       `*✦ ${config.prefix}تنصيب 𖥔 ⟦تفعيل القروب⟧*`,
@@ -565,7 +540,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // ¿تنصيب
+  // "تنصيب
   if (cmd === 'تنصيب') {
     const added = dbHelper.installGroup(remoteJid);
     const banner = getBannerBuffer();
@@ -573,7 +548,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
       added ? 'تنصيب البوت' : 'البوت منصوب مسبقاً',
       [
         `*✦ الحالة 𖥔 ⟦${added ? 'تم التنصيب بنجاح' : 'منصوب مسبقاً'}⟧*`,
-        `*✦ القراءة 𖥔 ⟦يقرأ كل رسائل هذا القروب⟧*`,
+        `*✦ الحماية 𖥔 ⟦السفاح والكشاف والمؤبدون مفعّلون هنا⟧*`,
         `*✦ الأوامر 𖥔 ⟦${config.prefix}اوامر⟧*`
       ]
     );
@@ -586,18 +561,20 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // ¿الغاء_تنصيب
+  if (!groupCfg) return;
+
+  // "الغاء_تنصيب
   if (cmd === 'الغاء_تنصيب' || cmd === 'إلغاء_تنصيب' || cmd === 'الغاء-تنصيب') {
     dbHelper.uninstallGroup(remoteJid);
     const replyText = formatDecoratedMessage('إلغاء التنصيب', [
-      `*✦ الحالة 𖥔 ⟦تم إيقاف البوت في القروب⟧*`,
-      `*✦ القراءة 𖥔 ⟦لن يقرأ رسائل هذا القروب بعد الآن⟧*`
+      `*✦ الحالة 𖥔 ⟦تم إيقاف الحماية في القروب⟧*`,
+      `*✦ التنبيه 𖥔 ⟦أعد كتابة ${config.prefix}تنصيب لتفعيله مجدداً⟧*`
     ]);
     await sendBotMessage(sock, remoteJid, { text: replyText }, { quoted: msg });
     return;
   }
 
-  // ¿فحص
+  // "فحص
   if (cmd === 'فحص') {
     const installedList = dbHelper.getInstalledGroups();
     const groupNames = [];
@@ -624,7 +601,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // ¿كشاف
+  // "كشاف
   if (cmd === 'كشاف') {
     const sub = (args[0] || '').toLowerCase();
     if (['اطفاء', 'إطفاء', 'ايقاف', 'إيقاف', 'off'].includes(sub)) {
@@ -658,7 +635,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // ¿سفاح
+  // "سفاح
   if (cmd === 'سفاح') {
     const replyText = formatDecoratedMessage('وضع السفاح', [
       `*✦ الحالة 𖥔 ⟦جاهز ومفعّل بأقصى سرعة⟧*`,
@@ -668,7 +645,7 @@ async function handleIncomingMessage(sock, msg, logFn) {
     return;
   }
 
-  // ¿مؤبد
+  // "مؤبد
   if (cmd === 'مؤبد') {
     pendingEternalSessions.set(sessionKey, {
       expiresAt: Date.now() + 60 * 1000
