@@ -2,22 +2,21 @@ const util = require('util');
 const {
   default: makeWASocket,
   useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion
+  DisconnectReason
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const config = require('./config');
 const {
   handleIncomingMessage,
   handleGroupParticipantsUpdate,
-  handleGroupJoinRequest
+  handleGroupJoinRequest,
+  clearCaches
 } = require('./handlers/commands');
 
 let isSocketOpen = false;
 let isRestarting = false;
 let activeSock = null;
 let restartTimer = null;
-let lastMessageAt = Date.now();
 let reconnectAttempts = 0;
 
 function logEvent(type, message) {
@@ -25,8 +24,7 @@ function logEvent(type, message) {
   const icons = {
     BOOT: '🚀',
     PAIR: '🔑',
-    ONLINE: '🟢',
-    READ: '📖',
+    ONLINE: '🔴',
     CMD: '⚡',
     DETECT: '🔭',
     KILLER: '🗡️',
@@ -53,7 +51,7 @@ function isSignalSessionNoise(args) {
     })
     .join(' ');
 
-  return /closing session|sessionentry|currentratchet|ephemeralkeypair|remoteidentitykey|bad mac|mac error|failed to decrypt|session error/i.test(
+  return /closing session|closing open session|incoming prekey bundle|sessionentry|currentratchet|ephemeralkeypair|remoteidentitykey|bad mac|mac error|failed to decrypt|session error/i.test(
     text
   );
 }
@@ -97,8 +95,14 @@ async function cleanupSocket(sockInstance) {
   } catch (_) {}
 }
 
-function scheduleRestart(reason = 'إعادة تشغيل تلقائية', delayMs = 2000) {
+function scheduleRestart(reason = 'إعادة تشغيل تلقائية', delayMs = 5000) {
   if (isRestarting) return;
+
+  if (reconnectAttempts >= 8) {
+    logEvent('WARN', 'تم بلوغ الحد الأقصى لمحاولات إعادة الربط المتتالية لتجنب استهلاك المعالج.');
+    return;
+  }
+
   isRestarting = true;
   isSocketOpen = false;
 
@@ -108,9 +112,9 @@ function scheduleRestart(reason = 'إعادة تشغيل تلقائية', delayM
   }
 
   reconnectAttempts += 1;
-  const backoffDelay = Math.min(delayMs + (reconnectAttempts - 1) * 1000, 8000);
+  const backoffDelay = Math.min(delayMs * reconnectAttempts, 30000);
 
-  logEvent('RECONNECT', `${reason} (محاولة #${reconnectAttempts}) — جاري إعادة الربط خلال ${(backoffDelay / 1000).toFixed(1)}ث...`);
+  logEvent('RECONNECT', `${reason} (محاولة #${reconnectAttempts}) — خلال ${(backoffDelay / 1000).toFixed(0)}ث...`);
 
   restartTimer = setTimeout(async () => {
     restartTimer = null;
@@ -120,8 +124,8 @@ function scheduleRestart(reason = 'إعادة تشغيل تلقائية', delayM
 
     isRestarting = false;
     startBot().catch((err) => {
-      logEvent('WARN', `خطأ أثناء إعادة تشغيل البوت: ${err.message}`);
-      scheduleRestart('محاولة إعادة تشغيل بعد فشل', 3000);
+      logEvent('WARN', `خطأ أثناء إعادة التشغيل: ${err.message}`);
+      scheduleRestart('محاولة إعادة تشغيل بعد فشل', 8000);
     });
   }, backoffDelay);
 }
@@ -137,7 +141,7 @@ async function startBot() {
   logEvent('BOOT', `جاري تشغيل ${config.botName}...`);
 
   const { state, saveCreds } = await useMultiFileAuthState('./session_auth');
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
+  const version = [2, 3000, 1015901307];
 
   const sock = makeWASocket({
     version,
@@ -145,12 +149,12 @@ async function startBot() {
     printQRInTerminal: false,
     auth: state,
     browser: ['Ubuntu', 'Chrome', '124.0.0.0'],
-    markOnlineOnConnect: true,
+    markOnlineOnConnect: false,
     syncFullHistory: false,
-    keepAliveIntervalMs: 20000,
+    keepAliveIntervalMs: 30000,
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
-    retryRequestDelayMs: 350,
+    retryRequestDelayMs: 500,
     getMessage: async () => undefined
   });
 
@@ -189,8 +193,7 @@ async function startBot() {
       isSocketOpen = true;
       isRestarting = false;
       reconnectAttempts = 0;
-      lastMessageAt = Date.now();
-      logEvent('ONLINE', `تم الاتصال بواتساب بنجاح والعمل مستمر (قراءة الرسائل نشطة).`);
+      logEvent('ONLINE', `الدرع الأحمر متصل ويعمل.`);
     } else if (connection === 'close') {
       isSocketOpen = false;
       const statusCode =
@@ -203,86 +206,55 @@ async function startBot() {
         statusCode === 401;
 
       if (!isLoggedOut) {
-        logEvent('WARN', `انقطع الاتصال (رمز: ${statusCode || '500/شبكة'})، جاري إعادة الربط...`);
-        scheduleRestart(`انقطاع الاتصال (رمز: ${statusCode || 'شبكة'})`, 1500);
+        scheduleRestart(`انقطاع الاتصال (رمز: ${statusCode || 'شبكة'})`, 5000);
       } else {
-        logEvent('WARN', `تم تسجيل الخروج من الجلسة (loggedOut). لا تحذف الجلسة إلا عند الحاجة وأعد الربط من الأجهزة المرتبطة.`);
+        logEvent('WARN', `تم تسجيل الخروج من الجلسة (loggedOut). أعد الربط من الأجهزة المرتبطة.`);
       }
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (activeSock !== sock) return;
     if (!['notify', 'append'].includes(type) || !Array.isArray(messages)) return;
 
-    lastMessageAt = Date.now();
-
     for (const msg of messages) {
-      handleIncomingMessage(sock, msg, (t, m) => {
-        lastMessageAt = Date.now();
-        logEvent(t, m);
-      }).catch((err) => {
-        if (!/bad mac|decrypt/i.test(err?.message || '')) {
-          logEvent('WARN', `خطأ أثناء معالجة رسالة: ${err.message}`);
-        }
-      });
+      handleIncomingMessage(sock, msg, logEvent).catch(() => {});
     }
   });
 
-  sock.ev.on('group-participants.update', async (update) => {
+  sock.ev.on('group-participants.update', (update) => {
     if (activeSock !== sock) return;
-    lastMessageAt = Date.now();
-    handleGroupParticipantsUpdate(sock, update, logEvent).catch((err) => {
-      logEvent('WARN', `خطأ في مراقبة الأعضاء: ${err.message}`);
-    });
+    handleGroupParticipantsUpdate(sock, update, logEvent).catch(() => {});
   });
 
-  sock.ev.on('group.join-request', async (requestEvent) => {
+  sock.ev.on('group.join-request', (requestEvent) => {
     if (activeSock !== sock) return;
-    lastMessageAt = Date.now();
-    handleGroupJoinRequest(sock, requestEvent, logEvent).catch((err) => {
-      logEvent('WARN', `خطأ في مراقبة طلبات الانضمام: ${err.message}`);
-    });
+    handleGroupJoinRequest(sock, requestEvent, logEvent).catch(() => {});
   });
 }
 
-// فحص صحة الاتصال كل 30 ثانية: إذا لم يكن مفتوحاً يعيد ربطه بشكل نظيف
-setInterval(() => {
-  if (isRestarting) return;
-  const wsReady = activeSock?.ws?.readyState;
-  // readyState: 1 = OPEN في WebSocket
-  if (!isSocketOpen || (wsReady !== undefined && wsReady !== 1)) {
-    scheduleRestart('فحص دوري: الاتصال غير نشط بعد تبديل/انقطاع الشبكة', 1500);
-  }
-}, 30000);
-
-// تنظيف دوري كل 5 دقائق (300,000 ms) لتخفيف الذاكرة وتصفية اللوق المؤقت
+// تنظيف دوري كل 10 دقائق للذاكرة والكاش بشكل خفيف دون ضغط على المعالج
 setInterval(() => {
   try {
-    if (typeof global.gc === 'function') {
-      global.gc();
+    if (typeof clearCaches === 'function') {
+      clearCaches();
     }
-    // مسح أسطر الطرفية القديمة (ANSI clear scrollback) لإبقاء اللوق خفيفاً ونظيفاً كل 5 دقائق
-    if (process.stdout.isTTY) {
-      process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
-    }
-    logEvent('CLEAN', 'تنظيف دوري (كل 5 دقائق) للذاكرة وسجل اللوق — الأداء مستقر.');
+    logEvent('CLEAN', 'تنظيف دوري كل 10 دقائق مكتمل.');
   } catch (_) {}
-}, 5 * 60 * 1000);
+}, 10 * 60 * 1000);
 
 process.on('uncaughtException', (err) => {
   if (isSignalSessionNoise([err?.message || ''])) return;
   logEvent('WARN', `خطأ غير متوقع: ${err.message}`);
-  scheduleRestart('تعافي من خطأ غير متوقع', 2000);
+  scheduleRestart('تعافي من خطأ غير متوقع', 6000);
 });
 
 process.on('unhandledRejection', (reason) => {
   const msg = reason?.message || String(reason || '');
   if (isSignalSessionNoise([msg])) return;
-  logEvent('WARN', `وعد مرفوض غير معالج: ${msg}`);
 });
 
 startBot().catch((err) => {
   logEvent('WARN', `خطأ فادح أثناء التشغيل: ${err.message}`);
-  scheduleRestart('إعادة تشغيل بعد خطأ بدء التشغيل', 3000);
+  scheduleRestart('إعادة تشغيل بعد خطأ بدء التشغيل', 8000);
 });
